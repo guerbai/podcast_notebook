@@ -32,6 +32,7 @@ def test_mocked_end_to_end_task_flow(tmp_path, monkeypatch):
         return output
 
     monkeypatch.setattr(task_module, "download_audio", fake_download)
+    monkeypatch.setattr(task_module, "validate_episode_audio", lambda path, expected: 30.0)
     monkeypatch.setattr(task_module, "transcribe_audio", fake_transcribe)
 
     client = TestClient(create_app(db_path=tmp_path / "app.db", executor=ImmediateExecutor()))

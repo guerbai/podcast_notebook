@@ -120,8 +120,8 @@ def _cached_episodes(rss_url: str) -> list[dict[str, Any]] | None:
     return _copy_episodes(episodes)
 
 
-def _fetch_all_episodes(rss_url: str, *, raise_on_error: bool = False) -> list[dict[str, Any]]:
-    cached = _cached_episodes(rss_url)
+def _fetch_all_episodes(rss_url: str, *, raise_on_error: bool = False, refresh: bool = False) -> list[dict[str, Any]]:
+    cached = None if refresh else _cached_episodes(rss_url)
     if cached is not None:
         return cached
 
@@ -144,10 +144,10 @@ def _fetch_all_episodes(rss_url: str, *, raise_on_error: bool = False) -> list[d
     return episodes
 
 
-def fetch_episodes(rss_url: str, keyword: str = "") -> list[dict[str, Any]]:
+def fetch_episodes(rss_url: str, keyword: str = "", *, refresh: bool = False) -> list[dict[str, Any]]:
     if not rss_url.strip():
         return []
-    episodes = _fetch_all_episodes(rss_url)
+    episodes = _fetch_all_episodes(rss_url, refresh=refresh)
     return filter_episodes(episodes, keyword)
 
 

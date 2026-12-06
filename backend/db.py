@@ -15,6 +15,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     rss_url TEXT NOT NULL,
     episode_title TEXT NOT NULL,
     episode_guid TEXT,
+    episode_published_at TEXT,
     audio_url TEXT NOT NULL,
     audio_duration_seconds REAL,
     shownotes TEXT NOT NULL DEFAULT '',
@@ -33,6 +34,8 @@ CREATE TABLE IF NOT EXISTS tasks (
     output_txt_path TEXT,
     summary_md_path TEXT,
     error_message TEXT,
+    source_retry_count INTEGER NOT NULL DEFAULT 0,
+    source_retry_at TEXT,
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     started_at TEXT,
     finished_at TEXT
@@ -61,6 +64,9 @@ TASK_MIGRATIONS = {
     "summarize_brief": "ALTER TABLE tasks ADD COLUMN summarize_brief TEXT NOT NULL DEFAULT ''",
     "summarize_en": "ALTER TABLE tasks ADD COLUMN summarize_en TEXT NOT NULL DEFAULT ''",
     "audio_duration_seconds": "ALTER TABLE tasks ADD COLUMN audio_duration_seconds REAL",
+    "episode_published_at": "ALTER TABLE tasks ADD COLUMN episode_published_at TEXT",
+    "source_retry_count": "ALTER TABLE tasks ADD COLUMN source_retry_count INTEGER NOT NULL DEFAULT 0",
+    "source_retry_at": "ALTER TABLE tasks ADD COLUMN source_retry_at TEXT",
 }
 
 
@@ -80,6 +86,7 @@ def connect_db(db_path: str | Path | None = None) -> sqlite3.Connection:
 def init_db(db_path: str | Path | None = None) -> None:
     with connect_db(db_path) as connection:
         connection.executescript(SCHEMA)
+        connection.execute("BEGIN IMMEDIATE")
         _migrate_tasks_table(connection)
 
 
@@ -145,6 +152,7 @@ def create_task(task: dict[str, Any], db_path: str | Path | None = None) -> dict
         "rss_url": task["rss_url"],
         "episode_title": task["episode_title"],
         "episode_guid": task.get("episode_guid"),
+        "episode_published_at": task.get("episode_published_at"),
         "audio_url": task["audio_url"],
         "audio_duration_seconds": task.get("audio_duration_seconds"),
         "shownotes": task.get("shownotes", ""),
@@ -170,13 +178,13 @@ def create_task(task: dict[str, Any], db_path: str | Path | None = None) -> dict
         cursor = connection.execute(
             """
             INSERT INTO tasks (
-                podcast_title, rss_url, episode_title, episode_guid, audio_url,
+                podcast_title, rss_url, episode_title, episode_guid, episode_published_at, audio_url,
                 audio_duration_seconds, shownotes, summarize, summarize_brief, summarize_en, status, progress_stage,
                 progress_percent, download_percent, transcription_percent, cancel_requested, pending_action,
                 audio_file_path, output_txt_path, summary_md_path, error_message, created_at, started_at, finished_at
             )
             VALUES (
-                :podcast_title, :rss_url, :episode_title, :episode_guid, :audio_url,
+                :podcast_title, :rss_url, :episode_title, :episode_guid, :episode_published_at, :audio_url,
                 :audio_duration_seconds, :shownotes, :summarize, :summarize_brief, :summarize_en, :status, :progress_stage,
                 :progress_percent, :download_percent, :transcription_percent, :cancel_requested, :pending_action,
                 :audio_file_path, :output_txt_path, :summary_md_path, :error_message, :created_at, :started_at, :finished_at
@@ -211,6 +219,29 @@ def update_task(
     if task is None:
         raise KeyError(task_id)
     return task
+
+
+def queue_source_retry(task: dict[str, Any], db_path: str | Path) -> dict[str, Any] | None:
+    now = datetime.now(timezone.utc).isoformat()
+    with connect_db(db_path) as connection:
+        row = connection.execute(
+            """
+            UPDATE tasks
+            SET status = 'queued', progress_stage = 'queued', started_at = ?, finished_at = NULL,
+                source_retry_at = COALESCE(source_retry_at, ?),
+                progress_percent = 0, download_percent = 0, transcription_percent = 0,
+                cancel_requested = 0, pending_action = '', error_message = NULL, audio_file_path = NULL
+            WHERE id = ? AND status = ? AND finished_at IS ? AND started_at IS ?
+            RETURNING *
+            """,
+            (now, now, task["id"], task["status"], task["finished_at"], task["started_at"]),
+        ).fetchone()
+        if row is not None:
+            connection.execute(
+                "INSERT INTO task_events (task_id, message, created_at) VALUES (?, ?, ?)",
+                (task["id"], "Audio source recheck queued", now),
+            )
+    return dict(row) if row is not None else None
 
 
 def fill_missing_summaries(

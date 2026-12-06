@@ -300,7 +300,7 @@ def test_maintenance_script_app_api_ignores_environment_proxy(monkeypatch):
     result = script.make_api_task_restarter("http://127.0.0.1:8000")(12)
 
     assert result == {"task": {"id": 2}}
-    assert posted_urls == ["http://127.0.0.1:8000/api/tasks/12/restart"]
+    assert posted_urls == ["http://127.0.0.1:8000/api/tasks/12/restart?automatic=true"]
     assert captured == [
         {"timeout": 5, "trust_env": False},
         {"timeout": 20, "trust_env": False},

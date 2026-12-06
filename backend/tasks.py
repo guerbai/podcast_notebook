@@ -3,13 +3,17 @@ from __future__ import annotations
 import html
 import sqlite3
 from concurrent.futures import Executor
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from hashlib import sha256
 from html.parser import HTMLParser
+from itertools import chain
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from backend.audio_sources import AudioSource, fallback_audio_sources, validate_episode_audio
 from backend.config import DOWNLOADS_DIR, SHOWNOTES_DIR
 from backend.db import (
     add_task_event,
@@ -19,9 +23,10 @@ from backend.db import (
     get_task,
     list_task_events,
     list_tasks,
+    queue_source_retry,
     update_task,
 )
-from backend.downloads import download_audio, guess_audio_filename
+from backend.downloads import AudioDownloadError, download_audio, guess_audio_filename
 from backend.rss import fetch_episodes
 from backend.transcription import audio_duration_seconds, sanitize_filename, transcribe_audio
 
@@ -35,6 +40,7 @@ class TaskCreate(BaseModel):
     audio_url: str = Field(min_length=1)
     audio_duration_seconds: float | None = Field(default=None, ge=0)
     episode_guid: str | None = None
+    episode_published_at: str | None = None
     shownotes: str = ""
 
 
@@ -220,10 +226,61 @@ def remove_task(task_id: int, db_path: str | Path) -> dict[str, Any] | None:
     }
 
 
-def restart_task(task_id: int, db_path: str | Path, executor: Executor) -> dict[str, Any] | None:
+def is_source_failure(task: dict[str, Any]) -> bool:
+    if task["status"] == "waiting_for_source" or (task["status"] == "queued" and task.get("source_retry_at")):
+        return True
+    error = (task.get("error_message") or "").lower()
+    return (
+        task["status"] == "failed"
+        and task["download_percent"] < 100
+        and ("curl" in error or "httpstatuserror" in error or "http status" in error)
+    )
+
+
+def _task_time(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    try:
+        date = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return date.replace(tzinfo=timezone.utc) if date.tzinfo is None else date
+
+
+def should_restart_task(task: dict[str, Any], now: datetime, restart_after: timedelta) -> bool:
+    if task["status"] == "archived":
+        return False
+    if task["status"] == "waiting_for_source":
+        retry_at = _task_time(task.get("source_retry_at"))
+        return retry_at is None or retry_at <= now
+    started_at = _task_time(task.get("started_at"))
+    if started_at is None or now - started_at <= restart_after:
+        return False
+    return not (
+        task["status"] == "completed" and task.get("progress_stage") == "completed"
+        and task["transcription_percent"] >= 100 and task.get("output_txt_path")
+    )
+
+
+def restart_task(
+    task_id: int, db_path: str | Path, executor: Executor, *, automatic: bool = False
+) -> dict[str, Any] | None:
     task = get_task(task_id, db_path)
     if task is None:
         return None
+
+    if automatic and not should_restart_task(task, datetime.now(timezone.utc), timedelta(hours=1)):
+        return {"task": task, "result": "skipped"}
+    if is_source_failure(task):
+        if task["status"] == "queued" and not (
+            automatic or should_restart_task(task, datetime.now(timezone.utc), timedelta(hours=1))
+        ):
+            return {"task": task, "result": "skipped"}
+        queued = queue_source_retry(task, db_path)
+        if queued is None:
+            return {"task": get_task(task_id, db_path), "result": "skipped"}
+        executor.submit(run_task, task_id, db_path, executor)
+        return {"task": queued, "replaced_task_id": task_id, "result": "restarted"}
 
     is_favorite = bool(task.get("is_favorite"))
     shownotes = _read_shownotes_reference(task.get("shownotes", ""))
@@ -232,6 +289,7 @@ def restart_task(task_id: int, db_path: str | Path, executor: Executor) -> dict[
         "rss_url": task["rss_url"],
         "episode_title": task["episode_title"],
         "episode_guid": task.get("episode_guid"),
+        "episode_published_at": task.get("episode_published_at"),
         "audio_url": task["audio_url"],
         "audio_duration_seconds": task.get("audio_duration_seconds"),
         "shownotes": shownotes,
@@ -345,27 +403,10 @@ def run_task(task_id: int, db_path: str | Path, executor: Executor | None = None
         )
         add_task_event(task_id, "Downloading audio", db_path=db_path)
 
-        DOWNLOADS_DIR.mkdir(parents=True, exist_ok=True)
-        download_name = guess_audio_filename(task["audio_url"], sanitize_filename(task["episode_title"]))
-        download_path = DOWNLOADS_DIR / download_name
-
-        def on_download(downloaded: int, total: int) -> None:
-            _raise_if_cancel_requested(task_id, db_path)
-            download_percent = min(downloaded / total, 1.0) * 100.0 if total else 0.0
-            update_task(
-                task_id,
-                {
-                    "status": _current_status(task_id, db_path),
-                    "progress_stage": "downloading_audio",
-                    "progress_percent": min(download_percent * 0.45, 45.0),
-                    "download_percent": min(download_percent, 100.0),
-                    "audio_file_path": str(download_path),
-                },
-                db_path,
-            )
-
-        download_audio(task["audio_url"], download_path, progress_callback=on_download)
+        download_path, source, duration = _download_task_audio(task, db_path)
         _raise_if_cancel_requested(task_id, db_path)
+        if source.url != task["audio_url"]:
+            add_task_event(task_id, f"Using alternate audio source: {urlsplit(source.url).hostname}", db_path=db_path)
 
         add_task_event(task_id, "Download complete", db_path=db_path)
         _set_task_state(
@@ -377,6 +418,10 @@ def run_task(task_id: int, db_path: str | Path, executor: Executor | None = None
             download_percent=100.0,
             transcription_percent=0.0,
             audio_file_path=str(download_path),
+            audio_url=source.url,
+            audio_duration_seconds=duration,
+            source_retry_at=None,
+            source_retry_count=0,
         )
         add_task_event(task_id, "Transcribing audio", db_path=db_path)
 
@@ -420,6 +465,8 @@ def run_task(task_id: int, db_path: str | Path, executor: Executor | None = None
         add_task_event(task_id, "Task completed", db_path=db_path)
     except TaskCancelledError:
         _handle_cancellation(task_id, db_path, executor)
+    except AudioDownloadError as exc:
+        _wait_for_audio_source(task, str(exc), db_path)
     except KeyError as exc:
         if exc.args == (task_id,):
             return
@@ -441,6 +488,56 @@ def run_task(task_id: int, db_path: str | Path, executor: Executor | None = None
             db_path,
         )
         add_task_event(task_id, f"Task failed: {exc}", level="error", db_path=db_path)
+
+
+def _download_task_audio(task: dict[str, Any], db_path: str | Path) -> tuple[Path, AudioSource, float]:
+    task_id = task["id"]
+    original = AudioSource(task["audio_url"], task.get("audio_duration_seconds"))
+    failures = []
+    for source in chain((original,), fallback_audio_sources(task)):
+        _raise_if_cancel_requested(task_id, db_path)
+        name = guess_audio_filename(source.url, sanitize_filename(task["episode_title"]))
+        source_key = sha256(source.url.encode()).hexdigest()[:12]
+        path = DOWNLOADS_DIR / f"{task_id}-{source_key}-{name}"
+
+        def on_download(downloaded: int, total: int) -> None:
+            _raise_if_cancel_requested(task_id, db_path)
+            percent = min(downloaded / total, 1.0) * 100.0 if total else 0.0
+            update_task(task_id, {
+                "status": _current_status(task_id, db_path),
+                "progress_stage": "downloading_audio",
+                "progress_percent": percent * 0.45,
+                "download_percent": percent,
+                "audio_file_path": str(path),
+            }, db_path)
+
+        on_download(0, 0)
+        try:
+            downloaded = download_audio(source.url, path, progress_callback=on_download)
+            return downloaded, source, validate_episode_audio(downloaded, source.expected_duration)
+        except AudioDownloadError as exc:
+            _raise_if_cancel_requested(task_id, db_path)
+            path.unlink(missing_ok=True)
+            failures.append(f"{urlsplit(source.url).hostname}: {exc}")
+    raise AudioDownloadError("; ".join(failures))
+
+
+def _wait_for_audio_source(task: dict[str, Any], error: str, db_path: str | Path) -> None:
+    now = datetime.now(timezone.utc)
+    count = task["source_retry_count"] + 1
+    delay = min(timedelta(days=7), timedelta(hours=12 * 2 ** min(count - 1, 4)))
+    update_task(task["id"], {
+        "status": "waiting_for_source",
+        "progress_stage": "waiting_for_source",
+        "progress_percent": 0,
+        "download_percent": 0,
+        "audio_file_path": None,
+        "error_message": error,
+        "finished_at": now.isoformat(),
+        "source_retry_count": count,
+        "source_retry_at": (now + delay).isoformat(),
+    }, db_path)
+    add_task_event(task["id"], f"Waiting for a full audio source: {error}", level="warning", db_path=db_path)
 
 
 def _set_task_state(task_id: int, db_path: str | Path, **values) -> dict[str, Any]:

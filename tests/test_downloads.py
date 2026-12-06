@@ -1,5 +1,8 @@
 import subprocess
+from io import BytesIO
 from pathlib import Path
+
+import pytest
 
 from backend.downloads import build_download_record
 from backend import downloads
@@ -82,7 +85,8 @@ def test_download_with_curl_sets_browser_like_user_agent(monkeypatch, tmp_path):
     monkeypatch.setattr(downloads, "_probe_content_length_with_curl", lambda audio_url: 2)
 
     class FakeProcess:
-        def __init__(self, command):
+        def __init__(self, command, *, stdout):
+            self.stdout = BytesIO(b"200")
             commands.append(command)
             output_path = Path(command[command.index("--output") + 1])
             output_path.write_bytes(b"ok")
@@ -107,7 +111,8 @@ def test_download_with_curl_enables_resume(monkeypatch, tmp_path):
     monkeypatch.setattr(downloads, "_probe_content_length_with_curl", lambda audio_url: 2)
 
     class FakeProcess:
-        def __init__(self, command):
+        def __init__(self, command, *, stdout):
+            self.stdout = BytesIO(b"200")
             commands.append(command)
             output_path = Path(command[command.index("--output") + 1])
             output_path.write_bytes(b"ok")
@@ -135,7 +140,8 @@ def test_download_with_curl_retries_failed_partial_download(monkeypatch, tmp_pat
     monkeypatch.setattr(downloads.time, "sleep", lambda seconds: None)
 
     class FakeProcess:
-        def __init__(self, command):
+        def __init__(self, command, *, stdout):
+            self.stdout = BytesIO(b"200")
             commands.append(command)
             self.return_code = return_codes.pop(0)
             output_path = Path(command[command.index("--output") + 1])
@@ -156,6 +162,25 @@ def test_download_with_curl_retries_failed_partial_download(monkeypatch, tmp_pat
     assert all(command[command.index("--continue-at") + 1] == "-" for command in commands)
     assert destination.read_bytes() == b"done"
     assert not downloads._partial_download_path(destination).exists()
+
+
+def test_curl_reports_final_forbidden_without_retry(monkeypatch, tmp_path):
+    calls = []
+
+    class FakeProcess:
+        def __init__(self, command, *, stdout):
+            self.stdout = BytesIO(b"403")
+            calls.append(command)
+
+        def poll(self):
+            return 56
+
+    monkeypatch.setattr(downloads.shutil, "which", lambda name: "/usr/bin/curl")
+    monkeypatch.setattr(downloads, "_probe_content_length_with_curl", lambda url: 0)
+    monkeypatch.setattr(downloads.subprocess, "Popen", FakeProcess)
+    with pytest.raises(downloads.AudioDownloadError, match="HTTP 403"):
+        downloads.download_audio("https://example.com/episode.mp3", tmp_path / "episode.mp3")
+    assert len(calls) == 1
 
 
 def test_probe_content_length_with_curl_sets_browser_like_user_agent(monkeypatch):

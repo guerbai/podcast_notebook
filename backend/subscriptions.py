@@ -141,6 +141,7 @@ def _check_podcast_feed(
             "rss_url": rss_url,
             "episode_title": title,
             "episode_guid": episode.get("guid"),
+            "episode_published_at": episode.get("published") or None,
             "audio_url": audio_url,
             "audio_duration_seconds": episode.get("audio_duration_seconds"),
             "shownotes": episode.get("shownotes", ""),

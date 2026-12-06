@@ -182,8 +182,8 @@ def create_app(db_path: str | Path | None = None, executor: ThreadPoolExecutor |
         return result
 
     @app.post("/api/tasks/{task_id}/restart")
-    def task_restart(task_id: int):
-        result = restart_task(task_id, app.state.db_path, app.state.executor)
+    def task_restart(task_id: int, automatic: bool = False):
+        result = restart_task(task_id, app.state.db_path, app.state.executor, automatic=automatic)
         if result is None:
             raise HTTPException(status_code=404, detail="Task not found")
         return result
