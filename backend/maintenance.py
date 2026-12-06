@@ -8,7 +8,7 @@ from typing import Any, Callable
 
 from backend.config import DB_PATH
 from backend.db import add_task_event, init_db, list_tasks, update_task
-from backend.tasks import restart_task
+from backend.tasks import restart_task, should_restart_task
 
 
 RestartTask = Callable[[int], dict[str, Any] | None]
@@ -44,16 +44,17 @@ def maintain_tasks(
 
     try:
         for task in list_tasks(db_path):
-            if not _should_restart(task, current_time, restart_after):
+            if not should_restart_task(task, current_time, restart_after):
                 continue
             if restart_task_func is not None:
                 result = restart_task_func(task["id"])
             else:
                 result = restart_task(task["id"], db_path, task_executor)
-            if result is None:
+            if result is None or result.get("result") == "skipped":
                 continue
             restarted_task_ids.append(task["id"])
-            replacement_task_ids.append(result["task"]["id"])
+            if result["task"]["id"] != task["id"]:
+                replacement_task_ids.append(result["task"]["id"])
 
         for task in list_tasks(db_path):
             deleted_path = _delete_audio_if_summary_is_old(task, db_path, current_time, audio_retention_after_summary)
@@ -67,24 +68,6 @@ def maintain_tasks(
         restarted_task_ids=restarted_task_ids,
         replacement_task_ids=replacement_task_ids,
         deleted_audio_paths=deleted_audio_paths,
-    )
-
-
-def _should_restart(task: dict[str, Any], now: datetime, restart_after: timedelta) -> bool:
-    if task.get("status") == "archived":
-        return False
-    started_at = _parse_datetime(task.get("started_at"))
-    if started_at is None or now - started_at <= restart_after:
-        return False
-    return not _download_and_transcription_completed(task)
-
-
-def _download_and_transcription_completed(task: dict[str, Any]) -> bool:
-    return (
-        task.get("status") == "completed"
-        and task.get("progress_stage") == "completed"
-        and float(task.get("transcription_percent") or 0) >= 100.0
-        and bool(task.get("output_txt_path"))
     )
 
 
@@ -138,16 +121,6 @@ def _existing_file(value: str | None) -> Path | None:
     except (OSError, ValueError):
         return None
     return path if path.is_file() else None
-
-
-def _parse_datetime(value: str | None) -> datetime | None:
-    if not value:
-        return None
-    try:
-        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    return _as_utc(parsed)
 
 
 def _as_utc(value: datetime) -> datetime:

@@ -161,6 +161,8 @@ const TRANSLATIONS = {
     existingTask: "已定位到现有任务",
     createdTask: "任务已创建，开始处理",
     taskRestarted: "任务已重新开始",
+    statusWaitingForSource: "待音源",
+    nextSourceCheck: "下次复查",
     status: {
       queued: "排队中",
       running: "执行中",
@@ -172,6 +174,7 @@ const TRANSLATIONS = {
     stageLabels: {
       queued: "等待开始",
       downloading_audio: "下载音频中",
+      waiting_for_source: "等待完整音源",
       transcribing: "转写中",
       finalizing: "正在收尾",
       completed: "已完成",
@@ -287,6 +290,8 @@ const TRANSLATIONS = {
     existingTask: "Found an existing task.",
     createdTask: "Task created and processing has started.",
     taskRestarted: "Task restarted.",
+    statusWaitingForSource: "Waiting for audio source",
+    nextSourceCheck: "Next source check",
     status: {
       queued: "Queued",
       running: "Running",
@@ -298,6 +303,7 @@ const TRANSLATIONS = {
     stageLabels: {
       queued: "Queued",
       downloading_audio: "Downloading audio",
+      waiting_for_source: "Waiting for a full audio source",
       transcribing: "Transcribing",
       finalizing: "Finalizing",
       completed: "Completed",
@@ -527,6 +533,7 @@ function scrollToTask(taskId) {
 
 function formatStatus(task) {
   if (task.status === "archived") return t("statusArchived");
+  if (task.status === "waiting_for_source") return t("statusWaitingForSource");
   return taskListStatus(task) === "completed" ? t("statusCompleted") : t("statusInProgress");
 }
 
@@ -590,6 +597,7 @@ function progressValue(value) {
 
 function taskListStatus(task) {
   if (task.status === "archived") return "archived";
+  if (task.status === "waiting_for_source") return "waiting_for_source";
   const downloadDone = progressValue(task.download_percent) >= 100;
   const transcriptionDone = progressValue(task.transcription_percent) >= 100;
   return downloadDone && transcriptionDone && Boolean(task.summarize) ? "completed" : "in_progress";
@@ -934,6 +942,7 @@ async function createTask(episode, button) {
         rss_url: state.selectedPodcast.rss_url,
         episode_title: episode.title,
         episode_guid: episode.guid,
+        episode_published_at: episode.published || null,
         audio_url: episode.audio_url,
         audio_duration_seconds: episode.audio_duration_seconds ?? null,
       }),
@@ -1166,6 +1175,7 @@ function renderTask(task) {
 
     <div class="ledger-meta">
       <span>${escapeHtml(t("stage"))}: ${escapeHtml(formatStage(task))}</span>
+      ${task.status === "waiting_for_source" && task.source_retry_at ? `<span>${escapeHtml(t("nextSourceCheck"))} ${escapeHtml(formatDate(task.source_retry_at))}</span>` : ""}
       ${versions.map((version) => `<span>${escapeHtml(t(version.title))}: ${escapeHtml(version.locked ? t(version.generating) : t(version.exists ? "generated" : "notGenerated"))}</span>`).join("")}
     </div>
 

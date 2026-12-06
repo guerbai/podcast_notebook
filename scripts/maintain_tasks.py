@@ -19,7 +19,7 @@ from backend.maintenance import MaintenanceResult, maintain_tasks  # noqa: E402
 def make_api_task_restarter(api_base_url: str):
     def restart_task(task_id: int):
         with httpx.Client(timeout=20, trust_env=False) as client:
-            response = client.post(f"{api_base_url.rstrip('/')}/api/tasks/{task_id}/restart")
+            response = client.post(f"{api_base_url.rstrip('/')}/api/tasks/{task_id}/restart?automatic=true")
         response.raise_for_status()
         return response.json()
 
